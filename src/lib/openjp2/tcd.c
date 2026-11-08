@@ -16,6 +16,7 @@
  * Copyright (c) 2012, CS Systemes d'Information, France
  * Copyright (c) 2017, IntoPIX SA <support@intopix.com>
  * Copyright (c) 2026, CtrlMovie AG
+ * Copyright (c) 2026, Mart Jansink
  * All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without
@@ -42,6 +43,13 @@
 
 #include "opj_includes.h"
 #include "opj_common.h"
+#include "dc_shift.h"
+#ifdef OPJ_USE_METAL
+#include <unistd.h> /* sysconf() */
+#include <pthread.h>
+#include "opj_metal_t1_dec.h"
+#include "opj_metal_dwt_dec.h"
+#endif
 
 // #define DEBUG_RATE_ALLOC
 
@@ -167,7 +175,8 @@ static OPJ_BOOL opj_tcd_t2_decode(opj_tcd_t *p_tcd,
 static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd,
                                   opj_event_mgr_t *p_manager);
 
-static OPJ_BOOL opj_tcd_dwt_decode(opj_tcd_t *p_tcd);
+static OPJ_BOOL opj_tcd_dwt_decode(opj_tcd_t *p_tcd,
+                                   opj_event_mgr_t *p_manager);
 
 static OPJ_BOOL opj_tcd_mct_decode(opj_tcd_t *p_tcd,
                                    opj_event_mgr_t *p_manager);
@@ -979,6 +988,7 @@ OPJ_BOOL opj_alloc_tile_component_data(opj_tcd_tilecomp_t *l_tilec)
     if ((l_tilec->data == 00) ||
             ((l_tilec->data_size_needed > l_tilec->data_size) &&
              (l_tilec->ownsData == OPJ_FALSE))) {
+        l_tilec->data_gpu_mappable = OPJ_FALSE;
         l_tilec->data = (OPJ_INT32 *) opj_image_data_alloc(l_tilec->data_size_needed);
         if (!l_tilec->data && l_tilec->data_size_needed != 0) {
             return OPJ_FALSE;
@@ -989,6 +999,7 @@ OPJ_BOOL opj_alloc_tile_component_data(opj_tcd_tilecomp_t *l_tilec)
     } else if (l_tilec->data_size_needed > l_tilec->data_size) {
         /* We don't need to keep old data */
         opj_image_data_free(l_tilec->data);
+        l_tilec->data_gpu_mappable = OPJ_FALSE;
         l_tilec->data = (OPJ_INT32 *) opj_image_data_alloc(l_tilec->data_size_needed);
         if (! l_tilec->data) {
             l_tilec->data_size = 0;
@@ -1002,6 +1013,39 @@ OPJ_BOOL opj_alloc_tile_component_data(opj_tcd_tilecomp_t *l_tilec)
     }
     return OPJ_TRUE;
 }
+
+#ifdef OPJ_USE_METAL
+/* As opj_alloc_tile_component_data(), but page-aligned and a whole number */
+/* of pages, so that the Metal T1 decoder and inverse DWT can map the     */
+/* plane and work in it (zero-copy). The buffer stays freeable with        */
+/* opj_image_data_free(), since that is free() with posix_memalign().      */
+/* Falls back to opj_alloc_tile_component_data(). */
+static OPJ_BOOL opj_alloc_tile_component_data_mappable(
+    opj_tcd_tilecomp_t *l_tilec)
+{
+#if defined(OPJ_HAVE_POSIX_MEMALIGN)
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const size_t needed = l_tilec->data_size_needed;
+    void* p = NULL;
+    if (l_tilec->data && l_tilec->ownsData && l_tilec->data_gpu_mappable &&
+            needed <= l_tilec->data_size) {
+        return OPJ_TRUE;
+    }
+    if (needed != 0 && needed <= SIZE_MAX - page &&
+            posix_memalign(&p, page, (needed + page - 1) & ~(page - 1)) == 0) {
+        if (l_tilec->ownsData && l_tilec->data) {
+            opj_image_data_free(l_tilec->data);
+        }
+        l_tilec->data = (OPJ_INT32*)p;
+        l_tilec->data_size = (needed + page - 1) & ~(page - 1);
+        l_tilec->ownsData = OPJ_TRUE;
+        l_tilec->data_gpu_mappable = OPJ_TRUE;
+        return OPJ_TRUE;
+    }
+#endif
+    return opj_alloc_tile_component_data(l_tilec);
+}
+#endif
 
 /* ----------------------------------------------------------------------- */
 
@@ -1825,6 +1869,26 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
 {
     OPJ_UINT32 l_data_read;
     OPJ_UINT32 compno;
+    /* OPJ_DEC_PROFILE=1: per tile stage wall times on stderr (fork) */
+    static int prof_env = -1;
+    OPJ_FLOAT64 prof_t[6] = { 0, 0, 0, 0, 0, 0 };
+    int prof;
+    if (prof_env < 0) {
+        prof_env = getenv("OPJ_DEC_PROFILE") != NULL ? 1 : 0;
+    }
+    prof = prof_env;
+    if (prof) {
+        prof_t[0] = opj_clock_wall();
+    }
+    p_tcd->prof_dec_busy = OPJ_FALSE;
+    p_tcd->dec_src_bytes = p_max_length;
+    p_tcd->prof_dec_pack = p_tcd->prof_dec_gpu = 0;
+    p_tcd->prof_dec_gpu_exec = p_tcd->prof_dec_scatter = 0;
+    p_tcd->prof_dec_cpu = p_tcd->prof_dec_gpu_wait = 0;
+    p_tcd->prof_dec_gpu_cblks = p_tcd->prof_dec_cpu_cblks = 0;
+    p_tcd->prof_dec_zero_copy = OPJ_FALSE;
+    p_tcd->prof_dec_dwt_gpu = 0;
+    p_tcd->prof_dec_dwt_gpu_comps = 0;
 
     p_tcd->tcd_tileno = p_tile_no;
     p_tcd->tcp = &(p_tcd->cp->tcps[p_tile_no]);
@@ -1893,7 +1957,13 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
 
             tilec->data_size_needed = l_data_size;
 
+#ifdef OPJ_USE_METAL
+            if (p_tcd->metal_t1 ?
+                    !opj_alloc_tile_component_data_mappable(tilec) :
+                    !opj_alloc_tile_component_data(tilec)) {
+#else
             if (!opj_alloc_tile_component_data(tilec)) {
+#endif
                 opj_event_msg(p_manager, EVT_ERROR,
                               "Size of tile data exceeds system limits\n");
                 return OPJ_FALSE;
@@ -1982,6 +2052,9 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
         return OPJ_FALSE;
     }
     /* FIXME _ProfStop(PGROUP_T2); */
+    if (prof) {
+        prof_t[1] = opj_clock_wall();
+    }
 
     /*------------------TIER1-----------------*/
 
@@ -1990,6 +2063,9 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
         return OPJ_FALSE;
     }
     /* FIXME _ProfStop(PGROUP_T1); */
+    if (prof) {
+        prof_t[2] = opj_clock_wall();
+    }
 
 
     /* For subtile decoding, now we know the resno_decoded, we can allocate */
@@ -2038,25 +2114,72 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
 
     /* FIXME _ProfStart(PGROUP_DWT); */
     if
-    (! opj_tcd_dwt_decode(p_tcd)) {
+    (! opj_tcd_dwt_decode(p_tcd, p_manager)) {
         return OPJ_FALSE;
     }
     /* FIXME _ProfStop(PGROUP_DWT); */
-
-    /*----------------MCT-------------------*/
-    /* FIXME _ProfStart(PGROUP_MCT); */
-    if
-    (! opj_tcd_mct_decode(p_tcd, p_manager)) {
-        return OPJ_FALSE;
+    if (prof) {
+        prof_t[3] = opj_clock_wall();
     }
-    /* FIXME _ProfStop(PGROUP_MCT); */
 
-    /* FIXME _ProfStart(PGROUP_DC_SHIFT); */
-    if
-    (! opj_tcd_dc_level_shift_decode(p_tcd)) {
-        return OPJ_FALSE;
+    /* With OUTPUT_MCT_DOMAIN=YES the caller applies the inverse MCT and the
+     * DC level shift itself (see the contract in openjpeg.h): the planes
+     * keep the output of the inverse DWT. */
+    if (!p_tcd->output_mct_domain) {
+        /*----------------MCT-------------------*/
+        /* FIXME _ProfStart(PGROUP_MCT); */
+        if
+        (! opj_tcd_mct_decode(p_tcd, p_manager)) {
+            return OPJ_FALSE;
+        }
+        /* FIXME _ProfStop(PGROUP_MCT); */
+        if (prof) {
+            prof_t[4] = opj_clock_wall();
+        }
+
+        /* FIXME _ProfStart(PGROUP_DC_SHIFT); */
+        if
+        (! opj_tcd_dc_level_shift_decode(p_tcd)) {
+            return OPJ_FALSE;
+        }
+        /* FIXME _ProfStop(PGROUP_DC_SHIFT); */
+    } else if (prof) {
+        prof_t[4] = opj_clock_wall();
     }
-    /* FIXME _ProfStop(PGROUP_DC_SHIFT); */
+
+    if (prof) {
+        prof_t[5] = opj_clock_wall();
+        fprintf(stderr,
+                "opj_dec_profile: tile %u (ms): t2 %.1f, t1 %.1f, dwt %.1f, "
+                "mct %.1f, dc_shift %.1f, total %.1f\n",
+                p_tile_no, 1e3 * (prof_t[1] - prof_t[0]),
+                1e3 * (prof_t[2] - prof_t[1]), 1e3 * (prof_t[3] - prof_t[2]),
+                1e3 * (prof_t[4] - prof_t[3]), 1e3 * (prof_t[5] - prof_t[4]),
+                1e3 * (prof_t[5] - prof_t[0]));
+        if (p_tcd->metal_t1 && p_tcd->prof_dec_share == -1) {
+            fprintf(stderr, "opj_dec_profile:   metal t1: split chose the CPU "
+                    "only\n");
+        } else if (p_tcd->metal_t1 && p_tcd->prof_dec_busy) {
+            fprintf(stderr, "opj_dec_profile:   metal t1: GPU busy, tile decoded "
+                    "on the CPU\n");
+        } else if (p_tcd->metal_t1) {
+            fprintf(stderr,
+                    "opj_dec_profile:   metal t1 (ms, cpu share %d%%): pack %.1f, "
+                    "gpu %.1f (exec %.1f), cpu during gpu %.1f, gpu wait %.1f, "
+                    "fallback+scatter %.1f; %u gpu / %u cpu code-blocks%s\n",
+                    p_tcd->prof_dec_share, 1e3 * p_tcd->prof_dec_pack,
+                    1e3 * p_tcd->prof_dec_gpu, 1e3 * p_tcd->prof_dec_gpu_exec,
+                    1e3 * p_tcd->prof_dec_cpu, 1e3 * p_tcd->prof_dec_gpu_wait,
+                    1e3 * p_tcd->prof_dec_scatter, p_tcd->prof_dec_gpu_cblks,
+                    p_tcd->prof_dec_cpu_cblks,
+                    p_tcd->prof_dec_zero_copy ? ", zero-copy" : "");
+        }
+        if (p_tcd->prof_dec_dwt_gpu_comps > 0) {
+            fprintf(stderr, "opj_dec_profile:   metal dwt: %u components, gpu "
+                    "exec %.1f ms\n", p_tcd->prof_dec_dwt_gpu_comps,
+                    1e3 * p_tcd->prof_dec_dwt_gpu);
+        }
+    }
 
 
     /*---------------TILE-------------------*/
@@ -2256,6 +2379,7 @@ static void opj_tcd_free_tile(opj_tcd_t *p_tcd)
         if (l_tile_comp->ownsData && l_tile_comp->data) {
             opj_image_data_free(l_tile_comp->data);
             l_tile_comp->data = 00;
+            l_tile_comp->data_gpu_mappable = OPJ_FALSE;
             l_tile_comp->ownsData = 0;
             l_tile_comp->data_size = 0;
             l_tile_comp->data_size_needed = 0;
@@ -2317,6 +2441,13 @@ static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
     volatile OPJ_BOOL ret = OPJ_TRUE;
     OPJ_BOOL check_pterm = OPJ_FALSE;
     opj_mutex_t* p_manager_mutex = NULL;
+#ifdef OPJ_USE_METAL
+    OPJ_UINT32 split_key = 0;
+    int split_cand = -1;
+    OPJ_BOOL split_measure = OPJ_FALSE;
+    OPJ_BOOL on_gpu = OPJ_FALSE;
+    OPJ_FLOAT64 t_start;
+#endif
 
     p_manager_mutex = opj_mutex_create();
 
@@ -2326,7 +2457,27 @@ static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
         check_pterm = OPJ_TRUE;
     }
 
-    for (compno = 0; compno < l_tile->numcomps;
+#ifdef OPJ_USE_METAL
+    /* the first call compiles the kernels: keep that out of the timing */
+    if (p_tcd->metal_t1) {
+        (void)opj_metal_t1_dec_available();
+    }
+    t_start = opj_clock_wall();
+    p_tcd->prof_dec_share = -2;
+    if (p_tcd->metal_t1) {
+        const int share = opj_t1_dec_split_choose(p_tcd, &split_key, &split_cand,
+                                                  &split_measure);
+        p_tcd->prof_dec_share = share;
+        on_gpu = share >= 0 &&
+                 opj_t1_decode_cblks_metal(p_tcd, &ret, p_manager, p_manager_mutex,
+                                           check_pterm, (OPJ_UINT32)share);
+    }
+    if (on_gpu) {
+        compno = l_tile->numcomps; /* skip the CPU loop */
+    } else
+#endif
+        compno = 0;
+    for (; compno < l_tile->numcomps;
             ++compno, ++l_tile_comp, ++l_tccp) {
         if (p_tcd->used_component != NULL && !p_tcd->used_component[compno]) {
             continue;
@@ -2340,6 +2491,17 @@ static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
     }
 
     opj_thread_pool_wait_completion(p_tcd->thread_pool, 0);
+#ifdef OPJ_USE_METAL
+    /* Only times of the chosen split count: not those of tiles that found */
+    /* the GPU busy or had nothing for it */
+    if (ret && split_cand >= 0 && (on_gpu || p_tcd->prof_dec_share < 0)) {
+        /* per coded megabyte, so that frames of different weight compare */
+        opj_t1_dec_split_report(split_key, split_cand,
+                                (opj_clock_wall() - t_start) * 1e6 /
+                                (OPJ_FLOAT64)opj_uint_max(p_tcd->dec_src_bytes, 1),
+                                split_measure);
+    }
+#endif
     if (p_manager_mutex) {
         opj_mutex_destroy(p_manager_mutex);
     }
@@ -2347,34 +2509,300 @@ static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
 }
 
 
-static OPJ_BOOL opj_tcd_dwt_decode(opj_tcd_t *p_tcd)
+#ifdef OPJ_USE_METAL
+/* GPU or CPU for the inverse DWT. With few CPU threads the GPU is several */
+/* times faster; with many, the CPU can be a little faster (and the GPU   */
+/* takes longer when it has been idle and clocked down). As for the T1    */
+/* split (t1.c), a small process-wide controller keeps the wall time of   */
+/* the DWT stage on either (EWMA) per thread count and tile-size class,   */
+/* uses the faster one and now and then tries the other for a short run,  */
+/* with an exponential back-off while it keeps losing. The samples are the */
+/* same either way. OPJ_METAL_DWT_DEC=0 keeps the DWT on the CPU, =1 on   */
+/* the GPU.                                                                */
+#define OPJ_DWT_ADAPT_RUN 4       /* decodes per run of the other one */
+#define OPJ_DWT_ADAPT_WARMUP 2    /* decodes after a switch that do not count */
+#define OPJ_DWT_ADAPT_PROBE_MIN 32
+#define OPJ_DWT_ADAPT_PROBE_MAX 512
+#define OPJ_DWT_ADAPT_FAR 2.0     /* a run ends once a decode is this much slower */
+#define OPJ_DWT_ADAPT_ALPHA 0.3
+#define OPJ_DWT_ADAPT_TCLASSES 33 /* thread counts 0 to 32, more count as 32 */
+
+typedef struct {
+    OPJ_UINT32 decodes;
+    double ewma[2];        /* [0] CPU, [1] GPU: seconds */
+    OPJ_UINT32 n[2];       /* measurements (an upper bound counts as one) */
+    OPJ_UINT32 next_probe; /* of the slower one, in decodes */
+    OPJ_UINT32 interval;
+    int probing;           /* a run of the slower one is going on */
+    int run_arm;
+    OPJ_UINT32 run_left;
+    int last_arm;
+    OPJ_UINT32 streak;     /* decodes in a row with last_arm, before this one */
+} opj_dwt_adapt_state_t;
+
+static opj_dwt_adapt_state_t opj_dwt_adapt[OPJ_DWT_ADAPT_TCLASSES][32];
+static pthread_mutex_t opj_dwt_adapt_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int opj_tcd_dwt_adapt_best(const opj_dwt_adapt_state_t* st)
+{
+    return st->n[0] == 0 ? 1 : st->n[1] == 0 ? 0 :
+           st->ewma[1] <= st->ewma[0] ? 1 : 0;
+}
+
+/* 1 for the GPU, 0 for the CPU. *key and *measure are for */
+/* opj_tcd_dwt_adapt_report() (*key < 0: nothing to report). */
+static int opj_tcd_dwt_adapt_choose(opj_tcd_t* p_tcd, int* key,
+                                    OPJ_BOOL* measure)
+{
+    static int env = -2;
+    const int nthreads = opj_thread_pool_get_thread_count(p_tcd->thread_pool);
+    opj_tcd_tile_t* tile = p_tcd->tcd_image->tiles;
+    OPJ_UINT64 samples = 0;
+    OPJ_UINT32 compno, sclass = 0, tclass;
+    opj_dwt_adapt_state_t* st;
+    int arm;
+
+    if (env == -2) {
+        const char* e = getenv("OPJ_METAL_DWT_DEC");
+        env = e == NULL ? -1 : strcmp(e, "0") == 0 ? 0 : 1;
+    }
+    *key = -1;
+    *measure = OPJ_FALSE;
+    if (env >= 0) {
+        return env;
+    }
+    for (compno = 0; compno < tile->numcomps; ++compno) {
+        const opj_tcd_tilecomp_t* tilec = &tile->comps[compno];
+        if (p_tcd->used_component == NULL || p_tcd->used_component[compno]) {
+            samples += (OPJ_UINT64)(tilec->x1 - tilec->x0) *
+                       (OPJ_UINT64)(tilec->y1 - tilec->y0);
+        }
+    }
+    while (sclass < 31 && (samples >> (sclass + 1)) != 0) {
+        sclass++;
+    }
+    tclass = (OPJ_UINT32)opj_int_max(0, opj_int_min(nthreads,
+                                     OPJ_DWT_ADAPT_TCLASSES - 1));
+    *key = (int)(tclass * 32 + sclass);
+
+    pthread_mutex_lock(&opj_dwt_adapt_mutex);
+    st = &opj_dwt_adapt[tclass][sclass];
+    st->decodes++;
+    if (st->run_left > 0) {
+        arm = st->run_arm;
+        st->run_left--;
+    } else if (st->n[1] == 0) {
+        arm = 1; /* the GPU first, then the CPU, until each is measured */
+    } else if (st->n[0] == 0) {
+        arm = 0;
+    } else {
+        const int best = opj_tcd_dwt_adapt_best(st);
+        if (st->next_probe == 0) {
+            st->next_probe = st->decodes + OPJ_DWT_ADAPT_PROBE_MIN;
+        }
+        arm = best;
+        if (st->decodes >= st->next_probe && !st->probing) {
+            arm = 1 - best;
+            st->probing = 1;
+            st->run_arm = arm;
+            st->run_left = OPJ_DWT_ADAPT_RUN - 1;
+        }
+    }
+    if (st->decodes > 1 && arm == st->last_arm) {
+        st->streak++;
+    } else {
+        st->streak = 0;
+        st->last_arm = arm;
+    }
+    *measure = st->streak >= OPJ_DWT_ADAPT_WARMUP;
+    pthread_mutex_unlock(&opj_dwt_adapt_mutex);
+    return arm;
+}
+
+static void opj_tcd_dwt_adapt_report(int key, int arm, OPJ_FLOAT64 cost,
+                                     OPJ_BOOL counted)
+{
+    opj_dwt_adapt_state_t* st;
+    const int other = 1 - arm;
+    if (key < 0 || key >= OPJ_DWT_ADAPT_TCLASSES * 32 || arm < 0 || arm > 1) {
+        return;
+    }
+    pthread_mutex_lock(&opj_dwt_adapt_mutex);
+    st = &opj_dwt_adapt[key / 32][key % 32];
+    if (st->n[other] > 0 && cost > OPJ_DWT_ADAPT_FAR * st->ewma[other]) {
+        /* far slower, even counting the GPU clock state: no need for more */
+        if (st->n[arm] == 0) {
+            st->ewma[arm] = cost; /* an upper bound */
+            st->n[arm] = 1;
+        }
+        if (st->probing && st->run_arm == arm) {
+            st->run_left = 0;
+        }
+    }
+    if (counted) {
+        st->ewma[arm] = st->n[arm] == 0 ? cost :
+                        (1.0 - OPJ_DWT_ADAPT_ALPHA) * st->ewma[arm] +
+                        OPJ_DWT_ADAPT_ALPHA * cost;
+        st->n[arm]++;
+    }
+    if (st->probing && st->run_arm == arm && st->run_left == 0) {
+        /* the end of a probe: back off while the probed one keeps losing */
+        if (opj_tcd_dwt_adapt_best(st) == arm) {
+            st->interval = OPJ_DWT_ADAPT_PROBE_MIN;
+        } else {
+            st->interval = opj_uint_min(opj_uint_max(st->interval,
+                                        OPJ_DWT_ADAPT_PROBE_MIN / 2) * 2,
+                                        OPJ_DWT_ADAPT_PROBE_MAX);
+        }
+        st->next_probe = st->decodes + st->interval;
+        st->probing = 0;
+    }
+    pthread_mutex_unlock(&opj_dwt_adapt_mutex);
+}
+
+/* With METAL_T1, the inverse 9/7 DWT of the whole tile-components whose  */
+/* planes the GPU can map runs on the GPU, all in one command buffer; the */
+/* others (5/3, windowed decoding, planes not mappable) stay on the CPU.   */
+/* Sets done[compno] for the components reconstructed. OPJ_FALSE if the  */
+/* GPU run failed after it may have changed a plane.                      */
+static OPJ_BOOL opj_tcd_dwt_decode_metal(opj_tcd_t *p_tcd, OPJ_BOOL* done)
+{
+    opj_tcd_tile_t * l_tile = p_tcd->tcd_image->tiles;
+    opj_metal_dwt_dec_comp* comps;
+    OPJ_UINT32* comp_of;
+    OPJ_UINT32 compno, n = 0, i;
+    double gpu_s = 0;
+    int ret;
+
+    if (!p_tcd->whole_tile_decoding) {
+        return OPJ_TRUE;
+    }
+    comps = (opj_metal_dwt_dec_comp*)opj_malloc(l_tile->numcomps *
+            sizeof(*comps));
+    comp_of = (OPJ_UINT32*)opj_malloc(l_tile->numcomps * sizeof(*comp_of));
+    if (!comps || !comp_of) {
+        opj_free(comps);
+        opj_free(comp_of);
+        return OPJ_TRUE; /* the CPU does them */
+    }
+    for (compno = 0; compno < l_tile->numcomps; ++compno) {
+        opj_tcd_tilecomp_t* tilec = &l_tile->comps[compno];
+        const OPJ_UINT32 numres = p_tcd->image->comps[compno].resno_decoded + 1;
+        const opj_tcd_resolution_t* top;
+        opj_metal_dwt_dec_comp* c = &comps[n];
+        OPJ_UINT32 r;
+
+        if ((p_tcd->used_component != NULL && !p_tcd->used_component[compno]) ||
+                p_tcd->tcp->tccps[compno].qmfbid != 0 || numres <= 1 ||
+                numres > OPJ_METAL_DWT_DEC_MAX_RES || numres > tilec->numresolutions ||
+                !tilec->data_gpu_mappable || tilec->data == NULL) {
+            continue;
+        }
+        /* the row stride of opj_dwt_decode_tile_97() */
+        top = &tilec->resolutions[tilec->minimum_num_resolutions - 1];
+        c->plane = tilec->data;
+        c->bytes = tilec->data_size;
+        c->stride = (OPJ_UINT32)(top->x1 - top->x0);
+        c->numres = numres;
+        for (r = 0; r < numres; ++r) {
+            c->res[r][0] = tilec->resolutions[r].x0;
+            c->res[r][1] = tilec->resolutions[r].y0;
+            c->res[r][2] = tilec->resolutions[r].x1;
+            c->res[r][3] = tilec->resolutions[r].y1;
+        }
+        comp_of[n++] = compno;
+    }
+    ret = n > 0 ? opj_metal_dwt_dec_97(comps, n, &gpu_s) : 0;
+    if (ret == 1) {
+        for (i = 0; i < n; ++i) {
+            done[comp_of[i]] = OPJ_TRUE;
+        }
+        p_tcd->prof_dec_dwt_gpu = gpu_s;
+        p_tcd->prof_dec_dwt_gpu_comps = n;
+    }
+    opj_free(comps);
+    opj_free(comp_of);
+    return ret >= 0;
+}
+#endif
+
+static OPJ_BOOL opj_tcd_dwt_decode(opj_tcd_t *p_tcd,
+                                   opj_event_mgr_t *p_manager)
 {
     OPJ_UINT32 compno;
     opj_tcd_tile_t * l_tile = p_tcd->tcd_image->tiles;
     opj_tcd_tilecomp_t * l_tile_comp = l_tile->comps;
     opj_tccp_t * l_tccp = p_tcd->tcp->tccps;
     opj_image_comp_t * l_img_comp = p_tcd->image->comps;
+    OPJ_BOOL* done = NULL;
+
+#ifdef OPJ_USE_METAL
+    int adapt_key = -1, adapt_arm = -1;
+    OPJ_BOOL adapt_measure = OPJ_FALSE;
+    OPJ_FLOAT64 t_start = 0;
+
+    if (p_tcd->metal_t1 && p_tcd->whole_tile_decoding) {
+        t_start = opj_clock_wall();
+        adapt_arm = opj_tcd_dwt_adapt_choose(p_tcd, &adapt_key, &adapt_measure);
+        if (adapt_arm == 1) {
+            done = (OPJ_BOOL*)opj_calloc(l_tile->numcomps, sizeof(OPJ_BOOL));
+            if (done && !opj_tcd_dwt_decode_metal(p_tcd, done)) {
+                /* The GPU run failed and may have changed the planes: */
+                /* decode the code-blocks again, on the CPU (that writes */
+                /* every sample the DWT reads), and do the whole DWT    */
+                /* there                                               */
+                OPJ_BOOL t1_ok;
+                opj_event_msg(p_manager, EVT_WARNING,
+                              "Metal inverse DWT failed: decoding the tile again "
+                              "on the CPU\n");
+                opj_free(done);
+                done = NULL;
+                adapt_key = -1;
+                p_tcd->metal_t1 = OPJ_FALSE;
+                t1_ok = opj_tcd_t1_decode(p_tcd, p_manager);
+                p_tcd->metal_t1 = OPJ_TRUE;
+                if (!t1_ok) {
+                    return OPJ_FALSE;
+                }
+            }
+        }
+    }
+#else
+    OPJ_UNUSED(p_manager);
+#endif
 
     for (compno = 0; compno < l_tile->numcomps;
             compno++, ++l_tile_comp, ++l_img_comp, ++l_tccp) {
         if (p_tcd->used_component != NULL && !p_tcd->used_component[compno]) {
             continue;
         }
+        if (done && done[compno]) {
+            continue;
+        }
 
         if (l_tccp->qmfbid == 1) {
             if (! opj_dwt_decode(p_tcd, l_tile_comp,
                                  l_img_comp->resno_decoded + 1)) {
+                opj_free(done);
                 return OPJ_FALSE;
             }
         } else {
             if (! opj_dwt_decode_real(p_tcd, l_tile_comp,
                                       l_img_comp->resno_decoded + 1)) {
+                opj_free(done);
                 return OPJ_FALSE;
             }
         }
 
     }
 
+    opj_free(done);
+#ifdef OPJ_USE_METAL
+    if (adapt_key >= 0) {
+        opj_tcd_dwt_adapt_report(adapt_key, adapt_arm,
+                                 opj_clock_wall() - t_start, adapt_measure);
+    }
+#endif
     return OPJ_TRUE;
 }
 
@@ -2529,18 +2957,61 @@ static OPJ_BOOL opj_tcd_mct_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
 }
 
 
+typedef struct {
+    OPJ_INT32* p;
+    OPJ_UINT32 width;
+    OPJ_UINT32 rows;
+    OPJ_UINT32 row_stride;
+    OPJ_INT32 shift;
+    OPJ_INT32 min;
+    OPJ_INT32 max;
+    OPJ_BOOL is_float;
+} opj_tcd_dc_shift_job_t;
+
+static void opj_tcd_dc_shift_rows(const opj_tcd_dc_shift_job_t* job)
+{
+    OPJ_UINT32 j;
+    OPJ_INT32* p = job->p;
+    for (j = 0; j < job->rows; ++j, p += job->row_stride) {
+        if (job->is_float) {
+            opj_dc_shift_row_float(p, job->width, job->shift, job->min, job->max);
+        } else {
+            opj_dc_shift_row_int(p, job->width, job->shift, job->min, job->max);
+        }
+    }
+}
+
+static void opj_tcd_dc_shift_job(void* user_data, opj_tls_t* tls)
+{
+    (void)tls;
+    opj_tcd_dc_shift_rows((const opj_tcd_dc_shift_job_t*)user_data);
+    opj_free(user_data);
+}
+
 static OPJ_BOOL opj_tcd_dc_level_shift_decode(opj_tcd_t *p_tcd)
 {
+    /* OPJ_DEC_SCALAR_DC_SHIFT=1: scalar and single-threaded, as upstream */
+    static int scalar_env = -1;
+    OPJ_BOOL scalar;
+    opj_thread_pool_t* tp = p_tcd->thread_pool;
+    OPJ_UINT32 nthreads;
     OPJ_UINT32 compno;
     opj_tcd_tilecomp_t * l_tile_comp = 00;
     opj_tccp_t * l_tccp = 00;
     opj_image_comp_t * l_img_comp = 00;
     opj_tcd_resolution_t* l_res = 00;
     opj_tcd_tile_t * l_tile;
-    OPJ_UINT32 l_width, l_height, i, j;
+    OPJ_UINT32 l_width, l_height, j;
     OPJ_INT32 * l_current_ptr;
     OPJ_INT32 l_min, l_max;
     OPJ_UINT32 l_stride;
+
+    if (scalar_env < 0) {
+        const char* env = getenv("OPJ_DEC_SCALAR_DC_SHIFT");
+        scalar_env = (env && atoi(env) != 0) ? 1 : 0;
+    }
+    scalar = scalar_env ? OPJ_TRUE : OPJ_FALSE;
+    nthreads = scalar ? 1U : (OPJ_UINT32)opj_thread_pool_get_thread_count(tp);
 
     l_tile = p_tcd->tcd_image->tiles;
     l_tile_comp = l_tile->comps;
@@ -2586,35 +3057,58 @@ static OPJ_BOOL opj_tcd_dc_level_shift_decode(opj_tcd_t *p_tcd)
             continue;
         }
 
-        if (l_tccp->qmfbid == 1) {
+        if (scalar) {
+            /* Row by row with the scalar kernels, for A/B comparisons */
             for (j = 0; j < l_height; ++j) {
-                for (i = 0; i < l_width; ++i) {
-                    /* TODO: do addition on int64 ? */
-                    *l_current_ptr = opj_int_clamp(*l_current_ptr + l_tccp->m_dc_level_shift, l_min,
-                                                   l_max);
-                    ++l_current_ptr;
+                if (l_tccp->qmfbid == 1) {
+                    opj_dc_shift_row_int_scalar(l_current_ptr, l_width,
+                                                l_tccp->m_dc_level_shift, l_min, l_max);
+                } else {
+                    opj_dc_shift_row_float_scalar(l_current_ptr, l_width,
+                                                  l_tccp->m_dc_level_shift, l_min, l_max);
                 }
-                l_current_ptr += l_stride;
+                l_current_ptr += l_width + l_stride;
+            }
+            continue;
+        }
+
+        if (nthreads > 1 && (OPJ_UINT64)l_width * l_height >= 65536) {
+            /* Bands of rows, a few per thread for balance */
+            const OPJ_UINT32 nbands = opj_uint_min(l_height, nthreads * 2);
+            const OPJ_UINT32 band = (l_height + nbands - 1) / nbands;
+            for (j = 0; j < l_height; j += band) {
+                opj_tcd_dc_shift_job_t* job = (opj_tcd_dc_shift_job_t*)opj_malloc(
+                                                  sizeof(*job));
+                if (!job) {
+                    opj_thread_pool_wait_completion(tp, 0);
+                    return OPJ_FALSE;
+                }
+                job->p = l_current_ptr + (OPJ_SIZE_T)j * (l_width + l_stride);
+                job->width = l_width;
+                job->rows = opj_uint_min(band, l_height - j);
+                job->row_stride = l_width + l_stride;
+                job->shift = l_tccp->m_dc_level_shift;
+                job->min = l_min;
+                job->max = l_max;
+                job->is_float = l_tccp->qmfbid != 1;
+                opj_thread_pool_submit_job(tp, opj_tcd_dc_shift_job, job);
             }
         } else {
-            for (j = 0; j < l_height; ++j) {
-                for (i = 0; i < l_width; ++i) {
-                    OPJ_FLOAT32 l_value = *((OPJ_FLOAT32 *) l_current_ptr);
-                    if (l_value > (OPJ_FLOAT32)INT_MAX) {
-                        *l_current_ptr = l_max;
-                    } else if (l_value < INT_MIN) {
-                        *l_current_ptr = l_min;
-                    } else {
-                        /* Do addition on int64 to avoid overflows */
-                        OPJ_INT64 l_value_int = (OPJ_INT64)opj_lrintf(l_value);
-                        *l_current_ptr = (OPJ_INT32)opj_int64_clamp(
-                                             l_value_int + l_tccp->m_dc_level_shift, l_min, l_max);
-                    }
-                    ++l_current_ptr;
-                }
-                l_current_ptr += l_stride;
-            }
+            opj_tcd_dc_shift_job_t job;
+            job.p = l_current_ptr;
+            job.width = l_width;
+            job.rows = l_height;
+            job.row_stride = l_width + l_stride;
+            job.shift = l_tccp->m_dc_level_shift;
+            job.min = l_min;
+            job.max = l_max;
+            job.is_float = l_tccp->qmfbid != 1;
+            opj_tcd_dc_shift_rows(&job);
         }
+    }
+
+    if (nthreads > 1) {
+        opj_thread_pool_wait_completion(tp, 0);
     }
 
     return OPJ_TRUE;
